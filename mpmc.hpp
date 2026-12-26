@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <mutex>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 template <size_t N>
 concept Power2 = (N&(N-1))==0;
@@ -31,7 +33,9 @@ struct MPMCSimpleQueue {
         }
     }
 
-    void push(const T& val) 
+    template <typename U>
+    requires std::is_assignable_v<T&, U&&>
+    void push(U&& val) 
     {
         // 1. Claim a ticket
         size_t ticket = head_.fetch_add(1, std::memory_order_relaxed);
@@ -46,13 +50,48 @@ struct MPMCSimpleQueue {
         }
 
         // 3. Write data
-        slot.storage = val;
+        slot.storage = std::forward<U>(val);
 
         // 4. Release to consumer (odd number)
         slot.turn.store(ticket + 1, std::memory_order_release);
 
         // 5. Wake a consumer parked in wait_pop_bulk(), if any.
         notifyConsumers();
+    }
+
+    // Non-blocking push.  Returns false immediately if the queue is full
+    // (val is left untouched).  Safe for multiple concurrent producers.
+    template <typename U>
+    requires std::is_assignable_v<T&, U&&>
+    bool try_push(U&& val)
+    {
+        size_t ticket = head_.load(std::memory_order_relaxed);
+        for (;;)
+        {
+            Slot& slot = slots_[ticket&Divisor];
+            const size_t turn = slot.turn.load(std::memory_order_acquire);
+            if (turn == ticket)
+            {
+                // Slot free for this ticket - try to claim it.
+                if (head_.compare_exchange_weak(ticket, ticket + 1,
+                                                std::memory_order_relaxed))
+                {
+                    slot.storage = std::forward<U>(val);
+                    slot.turn.store(ticket + 1, std::memory_order_release);
+                    notifyConsumers();
+                    return true;
+                }
+                // CAS reloaded `ticket` with the current head_; retry.
+            }
+            else
+            {
+                // Slot still owned by the previous lap.  If head_ has not
+                // advanced the queue is genuinely full; otherwise retry.
+                const size_t now = head_.load(std::memory_order_relaxed);
+                if (now == ticket) return false;
+                ticket = now;
+            }
+        }
     }
 
     void pop(T& val)
